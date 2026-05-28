@@ -1,0 +1,19 @@
+# ─── Pipecat Core + Extras ────────────────────────────────────────────────────
+# [local]  → LocalAudioTransport (microphone + speakers on Windows)
+# [openai] → OpenAILLMService
+# [aws]    → PollyTTSService (boto3 included)
+# [silero] → SileroVADAnalyzer (Voice Activity Detection)
+pipecat-ai[local,openai,aws,silero]
+
+# ─── LLM SDK (DeepInfra via OpenAI Agents SDK) ────────────────────────────────
+openai-agents
+
+# ─── AWS Transcribe Streaming STT ─────────────────────────────────────────────
+# Provides TranscribeStreamingClient + awscrt transport
+amazon-transcribe
+
+# ─── Backend HTTP Client ──────────────────────────────────────────────────────
+httpx
+
+# ─── Environment Variables ────────────────────────────────────────────────────
+python-dotenv
