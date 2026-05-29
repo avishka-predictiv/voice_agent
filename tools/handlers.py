@@ -1,16 +1,18 @@
 """
 tools/handlers.py
 
-Backend tool functions decorated with @function_tool from the Agents SDK.
+Pipecat-native tool handler functions for the medical appointment booking agent.
 
-Pattern mirrors your learning project's tools/math_tool.py:
-    @function_tool
-    def add(n1: int, n2: int) -> str: ...
+Each function is registered with OpenAILLMService via:
+    llm.register_function("tool_name", handler_function)
 
-The @function_tool decorator automatically:
-  - Generates the OpenAI JSON schema from Python type hints
-  - Uses the docstring as the tool description for the LLM
-  - Registers the function for the Agent to call
+The signature every handler MUST follow:
+    async def handler(params: FunctionCallParams) -> None
+        - params.arguments  : dict of LLM-provided arguments
+        - params.result_callback(json_string) : call this to return the result
+
+The result string is fed back to the LLM as the tool output — it continues
+generating the response with that data immediately (true streaming, no blocking).
 
 Two execution modes (controlled by USE_MOCK in .env):
   USE_MOCK=true  → returns hardcoded realistic data (no backend needed)
@@ -31,7 +33,7 @@ import logging
 from datetime import datetime, timedelta
 
 import httpx
-from agents import function_tool, RunContextWrapper
+from pipecat.services.llm_service import FunctionCallParams
 
 import config
 
@@ -83,7 +85,7 @@ def _mock_available_dates(doctor_id: str, near_date: str) -> list[str]:
 # ─── INTERNAL ROUTER ──────────────────────────────────────────────────────────
 
 async def _call_backend(tool_name: str, args: dict) -> str:
-    """Route to mock or real backend and return a JSON string."""
+    """Route to mock or real backend. Returns a JSON string."""
     if config.USE_MOCK:
         return _mock(tool_name, args)
     return await _real(tool_name, args)
@@ -169,135 +171,66 @@ async def _real(tool_name: str, args: dict) -> str:
             return json.dumps({"error": "Backend unreachable", "detail": str(e)})
 
 
-# ─── AGENT SDK TOOLS (@function_tool) ─────────────────────────────────────────
-# Each function is decorated with @function_tool (from the Agents SDK).
-# The SDK auto-generates the JSON schema from type hints and uses the
-# docstring as the description sent to the LLM — same pattern as your
-# learning project's tools/math_tool.py (@function_tool on add, multiply, etc.)
+# ─── PIPECAT TOOL HANDLERS ────────────────────────────────────────────────────
+# Each handler follows the Pipecat native function-calling signature:
+#   async def handler(params: FunctionCallParams) -> None
 #
-# RunContextWrapper is the first param (ctx) — gives session/context access.
-# It is NOT included in the LLM-facing schema.
+# params.arguments  = dict of LLM-supplied arguments
+# params.result_callback(json_str) = send result back to LLM (pipeline continues streaming)
+#
+# These are registered in pipeline_config.py via:
+#   llm.register_function("list_doctors", list_doctors_handler)
+# The JSON schema (shown to the LLM) is built from the LLMContext.tools list.
 
-@function_tool
-async def list_doctors(
-    ctx: RunContextWrapper,
-    specialty: str = "",
-    first_name: str = "",
-    last_name: str = "",
-) -> str:
-    """
-    Search for doctors in the clinic database by specialty, first name, or last name.
-    Call this as soon as the patient mentions a doctor name or medical specialty.
-    Returns a JSON object with a 'doctors' list and 'count'.
-    Each doctor has: id, first_name, last_name, specialty.
-    If count is 1, proceed with that doctor. If count > 1, ask patient to narrow down.
-    If count is 0, the doctor was not found — ask the patient to try again.
-    """
-    logger.info(f"[Tool] list_doctors(specialty={specialty!r}, first_name={first_name!r}, last_name={last_name!r})")
-    return await _call_backend("list_doctors", {
-        "specialty": specialty,
-        "first_name": first_name,
-        "last_name": last_name,
+async def list_doctors_handler(params: FunctionCallParams) -> None:
+    args = params.arguments
+    logger.info(f"[Tool] list_doctors({args})")
+    result = await _call_backend("list_doctors", {
+        "specialty":  args.get("specialty", ""),
+        "first_name": args.get("first_name", ""),
+        "last_name":  args.get("last_name", ""),
     })
+    await params.result_callback(result)
 
 
-@function_tool
-async def check_doctor_availability(
-    ctx: RunContextWrapper,
-    doctor_id: str,
-    date: str,
-) -> str:
-    """
-    Check if a specific doctor has open appointment slots on a given date.
-    'date' must be in ISO 8601 format: YYYY-MM-DD (example: 2026-06-04).
-    Returns JSON with 'available': true or false.
-    If available=true, immediately call get_available_slots next.
-    If available=false, call get_available_dates to find nearby alternatives.
-    """
-    logger.info(f"[Tool] check_doctor_availability(doctor_id={doctor_id!r}, date={date!r})")
-    return await _call_backend("check_doctor_availability", {
-        "doctor_id": doctor_id,
-        "date": date,
+async def check_doctor_availability_handler(params: FunctionCallParams) -> None:
+    args = params.arguments
+    logger.info(f"[Tool] check_doctor_availability({args})")
+    result = await _call_backend("check_doctor_availability", {
+        "doctor_id": args["doctor_id"],
+        "date":      args["date"],
     })
+    await params.result_callback(result)
 
 
-@function_tool
-async def get_available_dates(
-    ctx: RunContextWrapper,
-    doctor_id: str,
-    near_date: str,
-) -> str:
-    """
-    Get a list of up to 5 dates on which the doctor has available slots,
-    nearest to the given near_date. Use this when the doctor is unavailable
-    on the patient's requested date, or when the patient says 'whenever is fine'.
-    'near_date' must be in ISO 8601 format: YYYY-MM-DD.
-    Returns JSON with 'available_dates': list of YYYY-MM-DD strings.
-    Present these dates to the patient in natural spoken language.
-    """
-    logger.info(f"[Tool] get_available_dates(doctor_id={doctor_id!r}, near_date={near_date!r})")
-    return await _call_backend("get_available_dates", {
-        "doctor_id": doctor_id,
-        "near_date": near_date,
+async def get_available_dates_handler(params: FunctionCallParams) -> None:
+    args = params.arguments
+    logger.info(f"[Tool] get_available_dates({args})")
+    result = await _call_backend("get_available_dates", {
+        "doctor_id": args["doctor_id"],
+        "near_date": args.get("near_date", datetime.now().strftime("%Y-%m-%d")),
     })
+    await params.result_callback(result)
 
 
-@function_tool
-async def get_available_slots(
-    ctx: RunContextWrapper,
-    doctor_id: str,
-    date: str,
-) -> str:
-    """
-    Get the list of available appointment time slots for a doctor on a specific date.
-    Call this after check_doctor_availability returns available=true,
-    or after the patient selects a date from get_available_dates results.
-    'date' must be in ISO 8601 format: YYYY-MM-DD.
-    Returns JSON with 'slots': list of time strings like '09:00 AM', '2:30 PM'.
-    If the slots list is empty, all slots are fully booked — go back to date selection.
-    """
-    logger.info(f"[Tool] get_available_slots(doctor_id={doctor_id!r}, date={date!r})")
-    return await _call_backend("get_available_slots", {
-        "doctor_id": doctor_id,
-        "date": date,
+async def get_available_slots_handler(params: FunctionCallParams) -> None:
+    args = params.arguments
+    logger.info(f"[Tool] get_available_slots({args})")
+    result = await _call_backend("get_available_slots", {
+        "doctor_id": args["doctor_id"],
+        "date":      args["date"],
     })
+    await params.result_callback(result)
 
 
-@function_tool
-async def confirm_booking(
-    ctx: RunContextWrapper,
-    doctor_id: str,
-    date: str,
-    time_slot: str,
-    patient_name: str,
-    patient_phone: str,
-) -> str:
-    """
-    Finalise and create an appointment booking in the clinic system.
-    ONLY call this after the patient has explicitly said YES, OK, or confirmed.
-    NEVER call this speculatively or before patient confirmation.
-    'date' must be YYYY-MM-DD. 'time_slot' must match exactly what get_available_slots returned.
-    Returns JSON with 'success': true/false and 'booking_reference' on success.
-    Only tell the patient the appointment is confirmed after success=true is returned.
-    """
-    logger.info(f"[Tool] confirm_booking(doctor_id={doctor_id!r}, date={date!r}, slot={time_slot!r}, patient={patient_name!r})")
-    return await _call_backend("confirm_booking", {
-        "doctor_id": doctor_id,
-        "date": date,
-        "time_slot": time_slot,
-        "patient_name": patient_name,
-        "patient_phone": patient_phone,
+async def confirm_booking_handler(params: FunctionCallParams) -> None:
+    args = params.arguments
+    logger.info(f"[Tool] confirm_booking({args})")
+    result = await _call_backend("confirm_booking", {
+        "doctor_id":    args["doctor_id"],
+        "date":         args["date"],
+        "time_slot":    args["time_slot"],
+        "patient_name": args["patient_name"],
+        "patient_phone":args["patient_phone"],
     })
-
-
-# ─── EXPORT ───────────────────────────────────────────────────────────────────
-# Collect all @function_tool decorated functions for easy import into the agent.
-# Used in: agent/booking_agent.py → Agent(tools=BOOKING_TOOLS)
-
-BOOKING_TOOLS = [
-    list_doctors,
-    check_doctor_availability,
-    get_available_dates,
-    get_available_slots,
-    confirm_booking,
-]
+    await params.result_callback(result)
