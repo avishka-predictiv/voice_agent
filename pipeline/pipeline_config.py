@@ -1,19 +1,21 @@
 """
 pipeline/pipeline_config.py
 
-Assembles the Pipecat real-time audio pipeline with the Agents SDK as the brain.
+Assembles the Pipecat real-time audio pipeline.
 
 Data flow:
   Microphone
-    → LocalAudioTransport.input()    — raw PCM audio frames
-    → AWSTranscribeSTTService        — streams to AWS Transcribe → TranscriptionFrame
-    → AgentSDKProcessor              — Runner.run(booking_agent, session=SQLiteSession)
-                                       Handles: state machine, tool calls, guardrails, tracing
-    → PollyTTSService                — TTSSpeakFrame → PCM audio (AWS Polly Joanna neural)
-    → LocalAudioTransport.output()   — plays through speakers
+    → LocalAudioTransport.input()
+    → VADProcessor                    — voice activity detection (SileroVAD)
+    → AWSTranscribeSTTService         — real-time STT → TranscriptionFrame
+    → AgentSDKProcessor               — debounce accumulator → Runner.run() → TTSSpeakFrame (per sentence)
+    → AWSPollyTTSService              — TTSSpeakFrame → PCM audio
+    → LocalAudioTransport.output()    — speakers
 
-The OpenAILLMService and OpenAILLMContext from the previous version are removed entirely.
-The Agents SDK Runner replaces them with a proper agentic loop.
+KEY TUNING PARAMETERS (to fix phone-number chunking and latency):
+  VAD stop_secs=1.5         — 1.5s silence before declaring end-of-utterance
+  DEBOUNCE_SECS=1.5         — accumulate Transcribe partials for 1.5s (in AgentSDKProcessor)
+  allow_interruptions=True  — patient can barge in while agent is speaking
 """
 
 import logging
@@ -22,7 +24,8 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.task import PipelineParams, PipelineTask
-from pipecat.services.aws.tts import AWSPollyTTSService, AWSPollyTTSSettings
+from pipecat.processors.audio.vad_processor import VADProcessor
+from pipecat.services.aws.tts import AWSPollyTTSService
 from pipecat.transports.local.audio import LocalAudioTransport, LocalAudioTransportParams
 
 import config
@@ -34,20 +37,14 @@ logger = logging.getLogger(__name__)
 
 def build_pipeline(session_id: str | None = None) -> tuple[Pipeline, PipelineTask, LocalAudioTransport]:
     """
-    Build and return the complete Pipecat + Agents SDK voice pipeline.
+    Build and return the complete voice pipeline.
 
     Args:
-        session_id: Optional call/session identifier for SQLiteSession.
-                    Auto-generated if not provided.
-
-    Returns:
-        pipeline  — assembled Pipeline (for inspection)
-        task      — PipelineTask to pass to PipelineRunner.run()
-        transport — LocalAudioTransport (for event hooks)
+        session_id: Optional per-call identifier for SQLiteSession.
+                    Auto-generated (UUID) if not provided.
     """
 
     # ─── 1. Transport — Local Microphone + Speakers ───────────────────────────
-    # VAD is attached separately via a VADProcessor, not inside TransportParams in v1.2
     transport = LocalAudioTransport(
         LocalAudioTransportParams(
             audio_in_enabled=True,
@@ -57,60 +54,67 @@ def build_pipeline(session_id: str | None = None) -> tuple[Pipeline, PipelineTas
         )
     )
 
-    # Voice Activity Detection — segments speech utterances from continuous audio
-    vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.8))
+    # ─── 2. VAD — Voice Activity Detection ───────────────────────────────────
+    # stop_secs=1.5: wait 1.5 seconds of silence before declaring end-of-turn.
+    # This is the primary fix for phone-number chunking. At 0.5s, a natural
+    # pause between digits triggers a premature end-of-turn.
+    # 1.5s is comfortable for multi-digit input (phone numbers, dates, DOB).
+    # If patients still get cut off, increase to 2.0.
+    vad_analyzer = SileroVADAnalyzer(
+        params=VADParams(stop_secs=1.5)
+    )
+    vad_processor = VADProcessor(vad_analyzer=vad_analyzer)
 
-    # ─── 2. STT — AWS Transcribe ──────────────────────────────────────────────
+    # ─── 3. STT — AWS Transcribe ──────────────────────────────────────────────
     stt = AWSTranscribeSTTService(
         sample_rate=16_000,
         language_code="en-US",
     )
 
-    # ─── 3. Agents SDK Processor (replaces OpenAILLMService entirely) ─────────
-    # This is where Runner.run(booking_agent, ...) is called on each patient utterance.
+    # ─── 4. Agent Brain — Agents SDK + Debounce Buffer ────────────────────────
+    # The AgentSDKProcessor accumulates TranscriptionFrame fragments for
+    # DEBOUNCE_SECS after the last one arrives, then sends the merged text
+    # to Runner.run(booking_agent, ...). This is the second layer of protection
+    # against premature processing.
     agent_processor = AgentSDKProcessor(session_id=session_id)
 
-    # ─── 4. TTS — AWS Polly Joanna Neural ─────────────────────────────────────
-    # Receives TTSSpeakFrame from AgentSDKProcessor → converts to audio
-    # Credentials come from env vars: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+    # ─── 5. TTS — AWS Polly Joanna Neural ─────────────────────────────────────
     tts = AWSPollyTTSService(
         aws_access_key_id=config.AWS_ACCESS_KEY_ID,
-        api_key=config.AWS_SECRET_ACCESS_KEY,   # api_key = secret key in this service
+        api_key=config.AWS_SECRET_ACCESS_KEY,
         region=config.AWS_REGION,
-        voice_id=config.POLLY_VOICE_ID,         # "Joanna" — female neural
         sample_rate=16_000,
-        settings=AWSPollyTTSSettings(engine="neural"),
+        settings=AWSPollyTTSService.Settings(
+            voice=config.POLLY_VOICE_ID,   # "Joanna" — female neural
+            engine="neural",
+        ),
     )
 
-    # ─── 5. Pipeline Assembly ─────────────────────────────────────────────────
-    from pipecat.processors.audio.vad_processor import VADProcessor
-    vad_processor = VADProcessor(vad_analyzer=vad_analyzer)
-
+    # ─── 6. Pipeline Assembly ─────────────────────────────────────────────────
     pipeline = Pipeline(
         [
-            transport.input(),     # 🎤 Microphone → InputAudioRawFrame
-            vad_processor,         # 🎙 VAD: segments speech into utterances
-            stt,                   # 🗣 AudioRawFrame → TranscriptionFrame
-            agent_processor,       # 🧠 TranscriptionFrame → Runner.run() → TTSSpeakFrame
-            tts,                   # 🔊 TTSSpeakFrame → OutputAudioRawFrame (Polly)
-            transport.output(),    # 🔈 OutputAudioRawFrame → Speakers
+            transport.input(),    # Mic → InputAudioRawFrame
+            vad_processor,        # VAD: 1.5s silence = end of utterance
+            stt,                  # PCM → TranscriptionFrame
+            agent_processor,      # Debounce → Runner.run() → TTSSpeakFrame (per sentence)
+            tts,                  # TTSSpeakFrame → PCM (Polly Joanna neural)
+            transport.output(),   # PCM → Speakers
         ]
     )
 
     task = PipelineTask(
         pipeline,
         params=PipelineParams(
-            allow_interruptions=True,   # Patient can speak while agent is talking
+            allow_interruptions=True,  # Barge-in: patient can speak while agent talks
             enable_metrics=True,
         ),
     )
 
     logger.info(
         f"[Pipeline] Ready | "
-        # f"Agent: {booking_agent.name} | "
+        f"VAD stop_secs=1.5 | "
+        f"Debounce={AgentSDKProcessor.DEBOUNCE_SECS}s | "
         f"Model: {config.DEEPINFRA_MODEL} | "
-        f"STT: AWS Transcribe ({config.AWS_REGION}) | "
-        f"TTS: AWS Polly ({config.POLLY_VOICE_ID}) | "
         f"Mock: {config.USE_MOCK}"
     )
 
